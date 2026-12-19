@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="KFI">
+<meta name="theme-color" content="#000000">
+<meta name="robots" content="noindex, nofollow">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://api.github.com https://finnhub.io; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; base-uri 'none'; form-action 'none'">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+<title>KFI</title>
+</head>
+<body>
+<div id="lock" class="screen lock">
+  <div class="lock-inner">
+    <img src="apple-touch-icon.png" alt="" class="lock-icon">
+    <h1>KFI</h1>
+    <p id="lock-msg" class="muted">Locked</p>
+    <button id="unlock-btn" class="btn primary">Unlock with Face ID</button>
+    <form id="pin-form" class="hidden" autocomplete="off">
+      <input id="pin-input" type="password" inputmode="numeric" placeholder="Passcode" class="field">
+      <button class="btn primary" type="submit">Unlock</button>
+    </form>
+    <button id="reset-btn" class="link">Reset this device</button>
+  </div>
+</div>
+
+<div id="setup" class="screen hidden">
+  <div class="page">
+    <h1 class="large">Set up KFI</h1>
+    <p class="muted">Keys stay on this phone, encrypted. Nothing about your accounts is in the app's code.</p>
+    <form id="setup-form" autocomplete="off">
+      <div class="group">
+        <label class="row"><span>Data repo</span><input id="s-repo" class="field-inline" value="uscscott32-ai/kfi-data" spellcheck="false" autocapitalize="off"></label>
+        <label class="row"><span>GitHub token</span><input id="s-token" class="field-inline" type="password" placeholder="github_pat_…" spellcheck="false" autocapitalize="off"></label>
+        <label class="row"><span>Finnhub key</span><input id="s-finn" class="field-inline" type="password" placeholder="optional, for live quotes" spellcheck="false" autocapitalize="off"></label>
+      </div>
+      <p class="foot">GitHub token: fine-grained, only the data repo, Contents read and write. Finnhub: free key from finnhub.io (live quotes and news).</p>
+      <button class="btn primary wide" type="submit">Continue and turn on Face ID</button>
+      <p id="setup-msg" class="muted center"></p>
+    </form>
+  </div>
+</div>
+
+<div id="app" class="screen hidden">
+  <header class="nav">
+    <div class="nav-row">
+      <div>
+        <div id="nav-sub" class="nav-sub"></div>
+        <h1 id="nav-title" class="large">Summary</h1>
+      </div>
+      <div class="nav-actions">
+        <button id="refresh-btn" class="icon-btn" aria-label="Refresh">↻</button>
+        <button id="lock-btn" class="icon-btn" aria-label="Lock">⏻</button>
+      </div>
+    </div>
+  </header>
+  <main id="view"></main>
+  <nav class="tabbar">
+    <button data-tab="summary" class="on"><span class="ti">◉</span>Summary</button>
+    <button data-tab="holdings"><span class="ti">≣</span>Holdings</button>
+    <button data-tab="bonds"><span class="ti">⌬</span>Bonds</button>
+    <button data-tab="news"><span class="ti">✦</span>News</button>
+    <button data-tab="todo"><span class="ti">☑</span>To-Do</button>
+  </nav>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
