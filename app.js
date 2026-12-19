@@ -288,7 +288,7 @@ function toast(t) { const e = document.createElement('div'); e.className = 'toas
 /* ---------------- views ---------------- */
 function render() {
   const titles = { summary: 'Summary', holdings: 'Holdings', bonds: 'Bonds', news: 'News', todo: 'To-Do' };
-  $('#nav-title').textContent = titles[TAB];
+  $('#nav-title').textContent = 'KFI – ' + titles[TAB];
   const qd = quoteDay();
   $('#nav-sub').textContent = QTIME && marketOpen() ? 'Live · ' + QTIME.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
     : 'Close · ' + (qd ? qd.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'America/New_York' }) : dshort(DATA.brief.close_date));
