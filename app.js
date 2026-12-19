@@ -231,18 +231,31 @@ function value(p) {
     if (q) return { v: p.qty * q.c, d: p.qty * (q.c - q.pc), live: true, c: q.c, pc: q.pc };
     return { v: p.qty * p.close, d: 0, live: false, c: p.close };
   }
-  if (p.kind === 'fund') { // mutual fund: roll the file's NAV on its ETF sibling's move today
-    const q = Q[p.roll], base = p.qty * p.close;
-    if (q) { const r = q.c / q.pc; return { v: base * r, d: base * (r - 1), live: true, c: p.close * r, est: true }; }
+  if (p.kind === 'fund') { // mutual fund: roll the file's NAV on its ETF sibling since the file's close
+    const r = roll(p.roll), base = p.qty * p.close;
+    if (r) { const v = base * r.r; return { v, d: v * r.day, live: true, c: p.close * r.r, est: true }; }
     return { v: base, d: 0, live: false, c: p.close };
   }
   if (p.kind === 'blend') {
-    let r = 1, w = 0;
-    for (const [s, wt] of Object.entries(p.blend)) if (Q[s]) { r += wt * (Q[s].c / Q[s].pc - 1); w += wt; }
-    return { v: p.value * r, d: p.value * (r - 1), live: w > 0, est: true };
+    let r = 1, day = 0, w = 0;
+    for (const [s, wt] of Object.entries(p.blend)) { const x = roll(s); if (x) { r += wt * (x.r - 1); day += wt * x.day; w += wt; } }
+    const v = p.value * r;
+    return { v, d: v * day, live: w > 0, est: true };
   }
   return { v: 0, d: 0 };
 }
+// Move of an ETF since the data file's close. Uses the file's own close when it has one, so a
+// quote that IS the file's close (weekends, evenings) adds nothing; day = today's move share.
+function roll(sym) {
+  const q = Q[sym]; if (!q) return null;
+  const ref = (DATA.ref_closes || {})[sym];
+  let r;
+  if (ref) r = q.c / ref;
+  else r = qDate(q) > DATA.brief.close_date ? q.c / q.pc : 1;
+  return { r, day: 1 - q.pc / q.c };
+}
+function qDate(q) { return new Date(q.t * 1000).toLocaleDateString('en-CA', { timeZone: 'America/New_York' }); }
+function quoteDay() { const ts = Object.values(Q).map(q => q.t || 0); const t = Math.max(0, ...ts); return t ? new Date(t * 1000) : null; }
 function totals() {
   let v = 0, d = 0, bucket = 0;
   const acc = DATA.accounts.map(a => {
@@ -276,8 +289,9 @@ function toast(t) { const e = document.createElement('div'); e.className = 'toas
 function render() {
   const titles = { summary: 'Summary', holdings: 'Holdings', bonds: 'Bonds', news: 'News', todo: 'To-Do' };
   $('#nav-title').textContent = titles[TAB];
-  $('#nav-sub').textContent = QTIME ? 'Live · ' + QTIME.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
-    : 'Close · ' + dshort(DATA.brief.close_date);
+  const qd = quoteDay();
+  $('#nav-sub').textContent = QTIME && marketOpen() ? 'Live · ' + QTIME.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+    : 'Close · ' + (qd ? qd.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'America/New_York' }) : dshort(DATA.brief.close_date));
   document.querySelectorAll('.tabbar button').forEach(b => b.classList.toggle('on', b.dataset.tab === TAB));
   $('#view').innerHTML = ({ summary: vSummary, holdings: vHoldings, bonds: vBonds, news: vNews, todo: vTodo })[TAB]();
 }
@@ -330,8 +344,8 @@ function vSummary() {
   return `
   <div class="hero">
     <div class="big tnum">${$f(T.v)}</div>
-    <div class="chg ${cls(T.d)} tnum">${QTIME ? `${$s(T.d)} (${pc(dpct)}) today` : 'Last close'} </div>
-    <div class="meta">${QTIME ? '<span class="badge live">LIVE</span> estimate on file share counts' : `<span class="badge">CLOSE</span> ${esc(DATA.brief.label)} · Claude's brief`}${!SECRETS.finnhub ? ' · add a Finnhub key for live quotes' : ''}</div>
+    <div class="chg ${cls(T.d)} tnum">${QTIME ? `${$s(T.d)} (${pc(dpct)}) ${marketOpen() ? 'today' : 'on ' + (quoteDay() || new Date()).toLocaleDateString('en-US', { weekday: 'short', timeZone: 'America/New_York' })}` : 'Last close'} </div>
+    <div class="meta">${QTIME ? (marketOpen() ? '<span class="badge live">LIVE</span> estimate on file share counts' : '<span class="badge">CLOSED</span> last prices on file share counts') : `<span class="badge">CLOSE</span> ${esc(DATA.brief.label)} · Claude's brief`}${!SECRETS.finnhub ? ' · add a Finnhub key for live quotes' : ''}</div>
   </div>
   <div class="card" style="padding:10px 8px 6px">${chart(T)}</div>
   <div class="card">
