@@ -63,6 +63,28 @@ async function passkeyPrf(credId, prfSalt) {
   return r.first;
 }
 
+/* Fallback where PRF is missing: a random non-extractable key kept in this app's IndexedDB,
+   released only after a Face ID (user-verified) passkey check. */
+function idb(op, val) {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('kfi', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('k');
+    r.onerror = () => rej(r.error);
+    r.onsuccess = () => {
+      const tx = r.result.transaction('k', op === 'get' ? 'readonly' : 'readwrite'), st = tx.objectStore('k');
+      const q = op === 'get' ? st.get('key') : op === 'put' ? st.put(val, 'key') : st.delete('key');
+      q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
+    };
+  });
+}
+async function passkeyCheck(credId) {
+  const a = await navigator.credentials.get({ publicKey: {
+    challenge: crypto.getRandomValues(new Uint8Array(32)), rpId: location.hostname,
+    allowCredentials: [{ type: 'public-key', id: credId }], userVerification: 'required' } });
+  const flags = new Uint8Array(a.response.authenticatorData)[32];
+  if (!(flags & 0x04)) throw new Error('Face ID was not confirmed.');
+}
+
 /* ---------------- setup / lock ---------------- */
 function show(id) { for (const s of ['lock', 'setup', 'app']) $('#' + s).classList.toggle('hidden', s !== id); }
 function vault() { try { return JSON.parse(localStorage.getItem(VAULT)); } catch { return null; } }
@@ -75,18 +97,28 @@ async function doSetup(ev) {
   msg.textContent = 'Checking the token…';
   try { await gh('GET', DATA_PATH, null, secrets); } catch (e) { msg.textContent = 'GitHub said: ' + e.message; return; }
   const salt = crypto.getRandomValues(new Uint8Array(32));
-  let v = null;
+  let v = null, c = null;
   try {
     msg.textContent = 'Creating the Face ID passkey…';
-    const c = await passkeyCreate(salt);
+    c = await passkeyCreate(salt);
     const prf = c.first || await passkeyPrf(c.id, salt);
     KEY = await hkdfKey(prf, salt);
     v = { mode: 'prf', cred: b64(c.id), salt: b64(salt) };
   } catch (e) {
-    const pin = prompt('Face ID encryption is not available on this browser (' + e.message + ').\nChoose a passcode of 6+ digits instead:');
-    if (!pin || pin.length < 6) { msg.textContent = 'Setup stopped. A passcode of 6+ digits is needed without Face ID.'; return; }
-    KEY = await pinKey(pin, salt);
-    v = { mode: 'pin', salt: b64(salt) };
+    if (c) {  // passkey exists but no PRF: Face ID gate over a device-held key
+      try {
+        await passkeyCheck(c.id);
+        KEY = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+        await idb('put', KEY);
+        v = { mode: 'gate', cred: b64(c.id), salt: b64(salt) };
+      } catch (e2) { e = e2; }
+    }
+    if (!v) {
+      const pin = prompt('Face ID is not available here (' + e.message + ').\nChoose a passcode of 6+ digits instead:');
+      if (!pin || pin.length < 6) { msg.textContent = 'Setup stopped. A passcode of 6+ digits is needed without Face ID.'; return; }
+      KEY = await pinKey(pin, salt);
+      v = { mode: 'pin', salt: b64(salt) };
+    }
   }
   v.box = await seal(KEY, secrets);
   localStorage.setItem(VAULT, JSON.stringify(v));
@@ -100,6 +132,7 @@ async function unlock(pin) {
   try {
     m.textContent = 'Unlocking…';
     if (v.mode === 'prf') KEY = await hkdfKey(await passkeyPrf(unb64(v.cred), unb64(v.salt)), unb64(v.salt));
+    else if (v.mode === 'gate') { await passkeyCheck(unb64(v.cred)); KEY = await idb('get'); if (!KEY) throw new Error('Key missing; reset this device.'); }
     else KEY = await pinKey(pin, unb64(v.salt));
     SECRETS = await open_(KEY, v.box);
     enterApp();
@@ -118,7 +151,7 @@ function startLock() {
   if (!v) { show('setup'); return; }
   show('lock');
   $('#lock-msg').textContent = 'Locked';
-  $('#unlock-btn').classList.toggle('hidden', v.mode !== 'prf');
+  $('#unlock-btn').classList.toggle('hidden', v.mode === 'pin');
   $('#pin-form').classList.toggle('hidden', v.mode !== 'pin');
 }
 
@@ -438,7 +471,7 @@ $('#setup-form').addEventListener('submit', doSetup);
 $('#unlock-btn').addEventListener('click', () => unlock());
 $('#pin-form').addEventListener('submit', e => { e.preventDefault(); unlock($('#pin-input').value); $('#pin-input').value = ''; });
 $('#reset-btn').addEventListener('click', () => {
-  if (confirm('Remove the saved keys and cached data from this phone? You will set it up again.')) { localStorage.removeItem(VAULT); localStorage.removeItem(CACHE); location.reload(); }
+  if (confirm('Remove the saved keys and cached data from this phone? You will set it up again.')) { localStorage.removeItem(VAULT); localStorage.removeItem(CACHE); idb('del').catch(() => {}).finally(() => location.reload()); }
 });
 $('#lock-btn').addEventListener('click', lock);
 $('#refresh-btn').addEventListener('click', () => refresh(true));
