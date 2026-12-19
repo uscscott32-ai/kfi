@@ -508,5 +508,5 @@ async function enterApp() {
   timer = setInterval(() => { if (!document.hidden && marketOpen()) fetchQuotes().then(render); }, 60000);
 }
 
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
 startLock();
