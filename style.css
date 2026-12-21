@@ -41,7 +41,7 @@ h1.large{font-size:1.9rem;font-weight:700;letter-spacing:.2px;margin:0}
 .icon-btn svg{width:22px;height:22px}
 .icon-btn.spin svg{animation:spin 1s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
 .banner{background:#3a2a00;color:#ffd60a;font-size:.82rem;padding:calc(var(--sat) + 8px) 16px 8px;line-height:1.35}
-.banner+.nav{padding-top:8px}
+.banner:not(.hidden)+.nav{padding-top:8px}
 .ptr{position:fixed;top:calc(var(--sat) + 4px);left:0;right:0;text-align:center;color:var(--mu);font-size:.8rem;opacity:0;z-index:7;pointer-events:none}
 .ptr.on{color:var(--bl)}
 main{padding:2px 16px calc(var(--sab) + 100px)}
