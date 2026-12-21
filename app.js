@@ -7,7 +7,7 @@
 
 const $ = s => document.querySelector(s);
 const VAULT = 'ledger.vault.v1', CACHE = 'ledger.cache.v1', STATE_PATH = 'data/todo-state.json', DATA_PATH = 'data/ledger.json';
-const AUTOLOCK_MS = 2 * 60 * 1000;
+const VERSION = '5';
 const enc = new TextEncoder(), dec = new TextDecoder();
 const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
 const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
@@ -15,7 +15,7 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const safeUrl = u => (/^https:\/\//i.test(u || '') ? u : '#');
 
 let KEY = null, SECRETS = null, DATA = null, STATE = { done: {}, added: [] }, STATE_SHA = null;
-let Q = {}, QTIME = null, NEWS = null, TAB = 'summary', HOLD_MODE = 'positions', OPEN = new Set();
+let Q = {}, QTIME = null, NEWS = null, TAB = 'today', OPEN = new Set();
 let hiddenAt = 0, timer = null;
 
 /* ---------------- crypto ---------------- */
@@ -137,22 +137,26 @@ async function unlock(pin) {
     SECRETS = await open_(KEY, v.box);
     enterApp();
   } catch (e) {
-    KEY = null; m.textContent = v.mode === 'pin' ? 'Wrong passcode.' : 'Not unlocked: ' + (e.message || e.name);
+    KEY = null; m.textContent = v.mode === 'pin' ? 'Wrong passcode.' : (e.name === 'NotAllowedError' ? 'Tap to unlock with Face ID.' : 'Not unlocked: ' + (e.message || e.name));
+    $('#reset-btn').classList.remove('hidden');
   }
 }
 
-function lock() {
-  KEY = SECRETS = DATA = null; Q = {}; NEWS = null; clearInterval(timer);
-  $('#view').innerHTML = '';
-  startLock();
+function lock(manual) {
+  KEY = SECRETS = DATA = null; Q = {}; NEWS = null; SHEET = null; clearInterval(timer);
+  $('#view').innerHTML = ''; $('#sheet').innerHTML = '';
+  startLock(manual);
 }
-function startLock() {
+function startLock(manual) {
   const v = vault();
   if (!v) { show('setup'); return; }
   show('lock');
   $('#lock-msg').textContent = 'Locked';
   $('#unlock-btn').classList.toggle('hidden', v.mode === 'pin');
   $('#pin-form').classList.toggle('hidden', v.mode !== 'pin');
+  $('#reset-btn').classList.add('hidden');
+  $('#lock-ver').textContent = 'Version ' + VERSION;
+  if (v.mode !== 'pin' && !manual) unlock();   // go straight to Face ID on open
 }
 
 /* ---------------- GitHub (private data repo) ---------------- */
@@ -221,17 +225,45 @@ async function fetchNews() {
   NEWS = res.flat().filter(n => n.headline && !seen.has(n.headline) && seen.add(n.headline)).sort((a, b) => b.datetime - a.datetime).slice(0, 60);
 }
 
-/* ---------------- valuation ---------------- */
-function px(sym) { return Q[sym] ? Q[sym].c : null; }
+/* ================= valuation ================= */
+const HOLIDAYS = new Set(['2026-12-25', '2027-01-01', '2027-01-18', '2027-02-15', '2027-03-26', '2027-05-31', '2027-06-18', '2027-07-05', '2027-09-06', '2027-11-25', '2027-12-24']);
+const ETFS = new Set(['QQQ', 'OEF', 'VTI', 'VXUS', 'VIG', 'VTV', 'SGOV', 'VBK']);
+function etParts(d = new Date()) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short', hour: 'numeric', minute: 'numeric', hour12: false }).formatToParts(d).map(x => [x.type, x.value]));
+  return { date: `${p.year}-${p.month}-${p.day}`, wd: p.weekday, mins: (+p.hour % 24) * 60 + +p.minute };
+}
+function marketOpen() {
+  const e = etParts();
+  return !['Sat', 'Sun'].includes(e.wd) && !HOLIDAYS.has(e.date) && e.mins >= 570 && e.mins <= 960;
+}
+function expectedBriefDate() {
+  // the brief posts by ~11:00 ET on market days; before that, the previous market day's brief is current
+  let d = new Date(), first = true;
+  for (let i = 0; i < 10; i++) {
+    const e = etParts(d);
+    const market = !['Sat', 'Sun'].includes(e.wd) && !HOLIDAYS.has(e.date);
+    if (market && (!first || e.mins >= 660)) return e.date;
+    d = new Date(d - 864e5); first = false;
+  }
+  return '0000-00-00';
+}
+function isStale() { return DATA && DATA.brief.date < expectedBriefDate(); }
+
+function roll(sym) {
+  const q = Q[sym]; if (!q) return null;
+  const ref = (DATA.ref_closes || {})[sym];
+  const qd = new Date(q.t * 1000).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+  const r = ref ? q.c / ref : (qd > DATA.brief.close_date ? q.c / q.pc : 1);
+  return { r, day: 1 - q.pc / q.c };
+}
 function value(p) {
-  // returns {v: value now, d: change today, live: bool}
-  if (p.kind === 'bond' || p.kind === 'flat') { const v = p.value ?? p.qty * p.close; return { v, d: 0, live: false }; }
+  if (p.kind === 'bond' || p.kind === 'flat') return { v: p.value ?? p.qty * p.close, d: 0, live: false, c: p.close };
   if (p.kind === 'stock') {
     const q = Q[p.sym];
     if (q) return { v: p.qty * q.c, d: p.qty * (q.c - q.pc), live: true, c: q.c, pc: q.pc };
     return { v: p.qty * p.close, d: 0, live: false, c: p.close };
   }
-  if (p.kind === 'fund') { // mutual fund: roll the file's NAV on its ETF sibling since the file's close
+  if (p.kind === 'fund') {
     const r = roll(p.roll), base = p.qty * p.close;
     if (r) { const v = base * r.r; return { v, d: v * r.day, live: true, c: p.close * r.r, est: true }; }
     return { v: base, d: 0, live: false, c: p.close };
@@ -239,273 +271,431 @@ function value(p) {
   if (p.kind === 'blend') {
     let r = 1, day = 0, w = 0;
     for (const [s, wt] of Object.entries(p.blend)) { const x = roll(s); if (x) { r += wt * (x.r - 1); day += wt * x.day; w += wt; } }
-    const v = p.value * r;
-    return { v, d: v * day, live: w > 0, est: true };
+    const v = p.value * r; return { v, d: v * day, live: w > 0, est: true };
   }
   return { v: 0, d: 0 };
 }
-// Move of an ETF since the data file's close. Uses the file's own close when it has one, so a
-// quote that IS the file's close (weekends, evenings) adds nothing; day = today's move share.
-function roll(sym) {
-  const q = Q[sym]; if (!q) return null;
-  const ref = (DATA.ref_closes || {})[sym];
-  let r;
-  if (ref) r = q.c / ref;
-  else r = qDate(q) > DATA.brief.close_date ? q.c / q.pc : 1;
-  return { r, day: 1 - q.pc / q.c };
-}
-function qDate(q) { return new Date(q.t * 1000).toLocaleDateString('en-CA', { timeZone: 'America/New_York' }); }
-function quoteDay() { const ts = Object.values(Q).map(q => q.t || 0); const t = Math.max(0, ...ts); return t ? new Date(t * 1000) : null; }
 function totals() {
   let v = 0, d = 0, bucket = 0;
   const acc = DATA.accounts.map(a => {
     let av = a.cash || 0, ad = 0;
     for (const p of a.positions) { const x = value(p); av += x.v; ad += x.d; if (p.bucket) bucket += x.v; }
-    v += av; d += ad;
-    return { a, v: av, d: ad };
+    v += av; d += ad; return { a, v: av, d: ad };
   });
   const rec = (DATA.receivables || []).reduce((s, r) => s + r.amount, 0);
-  v += rec;
-  return { v, d, acc, bucket, rec };
+  return { v: v + rec, d, acc, bucket, rec };
+}
+function bySymbol(filter) {
+  const m = {};
+  for (const a of DATA.accounts) {
+    if (filter && filter !== 'all' && filter !== 'bucket' && a.group !== filter) continue;
+    for (const p of a.positions) {
+      if (filter === 'bucket' && !p.bucket) continue;
+      const y = value(p), k = p.sym;
+      const h = m[k] = m[k] || { sym: k, kind: p.kind, v: 0, d: 0, qty: 0, cost: 0, costV: 0, c: y.c, est: y.est, bucket: !!p.bucket, rows: [] };
+      h.v += y.v; h.d += y.d; h.qty += p.qty || 0;
+      if (p.basis != null && p.kind !== 'bond' && p.qty) { h.cost += p.basis * p.qty; h.costV += y.v; }
+      h.rows.push({ a, p, y });
+    }
+  }
+  return Object.values(m);
 }
 function topSingles(n) {
-  const etf = new Set(['QQQ', 'OEF', 'VTI', 'VXUS', 'VIG', 'VTV', 'SGOV', 'BGL']);
-  const m = {};
-  for (const a of DATA.accounts) for (const p of a.positions) if (p.kind === 'stock' && !etf.has(p.sym)) m[p.sym] = (m[p.sym] || 0) + value(p).v;
-  return Object.entries(m).sort((a, b) => b[1] - a[1]).slice(0, n).map(x => x[0]);
+  return bySymbol('all').filter(h => h.kind === 'stock' && !ETFS.has(h.sym) && h.sym !== 'BGL').sort((a, b) => b.v - a.v).slice(0, n).map(h => h.sym);
+}
+async function fetchCompanyNews(sym) {
+  if (!SECRETS.finnhub || ETFS.has(sym)) return [];
+  const k = encodeURIComponent(SECRETS.finnhub), to = new Date(), from = new Date(to - 7 * 864e5), d = x => x.toISOString().slice(0, 10);
+  try { const r = await fetch(`https://finnhub.io/api/v1/company-news?symbol=${encodeURIComponent(sym)}&from=${d(from)}&to=${d(to)}&token=${k}`); const a = await r.json(); return Array.isArray(a) ? a.slice(0, 8) : []; } catch { return []; }
 }
 
-/* ---------------- formatting ---------------- */
+/* ================= formatting ================= */
 const $f = (n, dp = 0) => (n < 0 ? '−' : '') + '$' + Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: dp, maximumFractionDigits: dp });
 const $s = n => (n >= 0 ? '+' : '−') + '$' + Math.abs(Math.round(n)).toLocaleString('en-US');
+const $k = n => { const a = Math.abs(n), s = n < 0 ? '−' : ''; return a >= 995000 ? `${s}$${(a / 1e6).toFixed(2)}M` : a >= 1000 ? `${s}$${Math.round(a / 1000)}K` : `${s}$${Math.round(a)}`; };
+const $ks = n => (n >= 0 ? '+' : '') + $k(n);
 const pc = (n, dp = 2) => (n >= 0 ? '+' : '−') + Math.abs(n).toFixed(dp) + '%';
-const $m = n => '$' + (n / 1e6).toFixed(2) + 'M';
 const cls = n => n > 0.005 ? 'gain' : n < -0.005 ? 'loss' : '';
-const pill = n => `<span class="pill ${n > 0.005 ? 'up' : n < -0.005 ? 'dn' : 'fl'} tnum">${pc(n)}</span>`;
 const dshort = iso => new Date(iso + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+const wday = () => new Date().toLocaleDateString('en-US', { weekday: 'short', timeZone: 'America/New_York' });
 function toast(t) { const e = document.createElement('div'); e.className = 'toast'; e.textContent = t; document.body.append(e); setTimeout(() => e.remove(), 2200); }
+const ICON = {
+  today: '<svg viewBox="0 0 24 24"><path d="M3 17l5-5 4 3 7-8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 21h18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  holdings: '<svg viewBox="0 0 24 24"><g fill="currentColor"><circle cx="5" cy="6" r="1.6"/><circle cx="5" cy="12" r="1.6"/><circle cx="5" cy="18" r="1.6"/></g><path d="M9 6h11M9 12h11M9 18h11" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  news: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M7 9h10M7 13h10M7 17h6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  plan: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/></svg>',
+};
 
-/* ---------------- views ---------------- */
+/* ================= UI state ================= */
+let RANGE = '3M', HFILTER = 'all', HSORT = 'value', PILL = 0, SHOWALL = false, NFILTER = 'all', PSEG = 'actions', SHEET = null, SHEET_NEWS = null, SHOW_DONE = false;
+const TITLES = { today: 'Today', holdings: 'Holdings', news: 'News', plan: 'Plan' };
+
 function render() {
-  const titles = { summary: 'Summary', holdings: 'Holdings', bonds: 'Bonds', news: 'News', todo: 'To-Do' };
-  $('#nav-title').textContent = 'KFI – ' + titles[TAB];
-  const qd = quoteDay();
-  $('#nav-sub').textContent = QTIME && marketOpen() ? 'Live · ' + QTIME.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
-    : 'Close · ' + (qd ? qd.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'America/New_York' }) : dshort(DATA.brief.close_date));
+  if (!DATA) return;
+  $('#nav-title').textContent = 'KFI – ' + TITLES[TAB];
+  const qd = Math.max(0, ...Object.values(Q).map(q => q.t || 0));
+  const sub = $('#nav-sub');
+  if (QTIME && marketOpen()) sub.innerHTML = `<span class="live">● LIVE</span> · ${esc(QTIME.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }))}`;
+  else sub.textContent = 'CLOSED · ' + (qd ? new Date(qd * 1000).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'America/New_York' }) : new Date(DATA.brief.close_date + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })).toUpperCase();
+  $('#stale').classList.toggle('hidden', !isStale());
+  $('#stale').textContent = `Data from ${dshort(DATA.brief.date)}. Today's brief hasn't updated it yet, so recent buys or deposits may be missing. Prices are still live.`;
   document.querySelectorAll('.tabbar button').forEach(b => b.classList.toggle('on', b.dataset.tab === TAB));
-  $('#view').innerHTML = ({ summary: vSummary, holdings: vHoldings, bonds: vBonds, news: vNews, todo: vTodo })[TAB]();
+  $('#view').innerHTML = ({ today: vToday, holdings: vHoldings, news: vNews, plan: vPlan })[TAB]();
+  renderSheet();
+  bindChart();
 }
 
-function chart(T) {
-  const pts = DATA.history.slice(-70).map(h => ({ d: h.d, v: h.v }));
-  const today = new Date().toISOString().slice(0, 10);
-  if (QTIME && pts.length && pts[pts.length - 1].d < today) pts.push({ d: today, v: T.v, live: true });
-  else if (QTIME && pts.length) pts[pts.length - 1] = { d: today, v: T.v, live: true };
-  const peak = DATA.peak.value, line10 = peak * 0.9;
-  const vs = pts.map(p => p.v).concat([peak, line10]);
-  const lo = Math.min(...vs) * 0.995, hi = Math.max(...vs) * 1.003;
-  const W = 340, H = 170, x = i => 4 + i * (W - 8) / Math.max(1, pts.length - 1), y = v => 8 + (hi - v) / (hi - lo) * (H - 26);
+/* ---------- portfolio chart with ranges and touch ---------- */
+function rangeStart() {
+  const now = new Date(), d = new Date(now);
+  if (RANGE === '1M') d.setMonth(d.getMonth() - 1);
+  else if (RANGE === '3M') d.setMonth(d.getMonth() - 3);
+  else if (RANGE === 'YTD') return `${now.getFullYear()}-01-01`;
+  else return '0000';
+  return d.toISOString().slice(0, 10);
+}
+let CHART_PTS = [];
+function chartSvg(pts, opts = {}) {
+  const W = 340, H = 150, lines = opts.lines || [];
+  const vs = pts.map(p => p.v).concat(lines.map(l => l.v));
+  const lo = Math.min(...vs) * 0.997, hi = Math.max(...vs) * 1.003;
+  const x = i => 4 + i * (W - 8) / Math.max(1, pts.length - 1), y = v => 10 + (hi - v) / (hi - lo) * (H - 32);
   const path = pts.map((p, i) => (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(p.v).toFixed(1)).join(' ');
-  const up = pts.length > 1 && pts[pts.length - 1].v >= pts[0].v;
-  const col = up ? '#30d158' : '#ff453a';
-  return `<svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-    <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${col}" stop-opacity=".35"/><stop offset="1" stop-color="${col}" stop-opacity="0"/></linearGradient></defs>
-    <line x1="0" x2="${W}" y1="${y(peak)}" y2="${y(peak)}" stroke="#8e8e93" stroke-dasharray="3 4" stroke-width="1"/>
-    <line x1="0" x2="${W}" y1="${y(line10)}" y2="${y(line10)}" stroke="#ff9f0a" stroke-dasharray="5 4" stroke-width="1.2"/>
-    <text x="${W - 4}" y="${y(peak) - 4}" fill="#8e8e93" font-size="10" text-anchor="end">Peak ${$m(peak)}</text>
-    <text x="${W - 4}" y="${y(line10) + 12}" fill="#ff9f0a" font-size="10" text-anchor="end">10% line ${$m(line10)}</text>
-    <path d="${path} L ${x(pts.length - 1)} ${H} L ${x(0)} ${H} Z" fill="url(#g)"/>
-    <path d="${path}" fill="none" stroke="${col}" stroke-width="2" stroke-linejoin="round"/>
-    <circle cx="${x(pts.length - 1)}" cy="${y(pts[pts.length - 1].v)}" r="3.5" fill="${col}"/>
-    <text x="4" y="${H - 2}" fill="#8e8e93" font-size="10">${dshort(pts[0].d)}</text>
-    <text x="${W - 4}" y="${H - 2}" fill="#8e8e93" font-size="10" text-anchor="end">${pts[pts.length - 1].live ? 'Now' : dshort(pts[pts.length - 1].d)}</text></svg>`;
+  const mid = pts[Math.floor(pts.length / 2)];
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" ${opts.id ? `id="${opts.id}"` : ''}>
+    <defs><linearGradient id="gf" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e5e5ea" stop-opacity=".16"/><stop offset="1" stop-color="#e5e5ea" stop-opacity="0"/></linearGradient></defs>
+    ${lines.map(l => `<line x1="0" x2="${W}" y1="${y(l.v)}" y2="${y(l.v)}" stroke="${l.c}" stroke-dasharray="${l.dash}" stroke-width="1.2"/><text x="4" y="${y(l.v) - 4}" fill="${l.c}" font-size="10">${esc(l.t)}</text>`).join('')}
+    <path d="${path} L ${x(pts.length - 1)} ${H - 22} L ${x(0)} ${H - 22} Z" fill="url(#gf)"/>
+    <path d="${path}" fill="none" stroke="#f2f2f7" stroke-width="2" stroke-linejoin="round"/>
+    <circle cx="${x(pts.length - 1)}" cy="${y(pts[pts.length - 1].v)}" r="3.5" fill="#f2f2f7"/>
+    <text x="4" y="${H - 6}" fill="#8e8e93" font-size="10">${dshort(pts[0].d)}</text>
+    ${mid && pts.length > 6 ? `<text x="${W / 2}" y="${H - 6}" fill="#8e8e93" font-size="10" text-anchor="middle">${dshort(mid.d)}</text>` : ''}
+    <text x="${W - 4}" y="${H - 6}" fill="#8e8e93" font-size="10" text-anchor="end">${pts[pts.length - 1].live ? 'Now' : dshort(pts[pts.length - 1].d)}</text>
+    <g class="scrub hidden"><line y1="6" y2="${H - 22}" stroke="#0a84ff" stroke-width="1.2"/><circle r="4.5" fill="#0a84ff"/></g></svg>`;
+}
+function portfolioChart(T) {
+  const s = rangeStart();
+  let pts = DATA.history.filter(h => h.d >= s).map(h => ({ d: h.d, v: h.v }));
+  if (pts.length < 2) pts = DATA.history.slice(-2).map(h => ({ d: h.d, v: h.v }));
+  const today = etParts().date;
+  if (QTIME) { if (pts[pts.length - 1].d >= today) pts.pop(); pts.push({ d: today, v: T.v, live: true }); }
+  CHART_PTS = pts;
+  const peak = DATA.peak.value;
+  return `<div class="card chart-card"><div class="scrub-lab" id="scrub-lab"></div>${chartSvg(pts, { id: 'pchart', lines: [{ v: peak, c: '#8e8e93', dash: '3 4', t: 'Peak ' + $k(peak) }, { v: peak * 0.9, c: '#ff9f0a', dash: '5 4', t: 'Freeze line ' + $k(peak * 0.9) }] })}
+    <div class="rng">${['1M', '3M', 'YTD', 'All'].map(r => `<button data-range="${r}" class="${r === RANGE ? 'on' : ''}">${r}</button>`).join('')}</div></div>`;
+}
+function bindChart() {
+  const svg = document.getElementById('pchart'); if (!svg || CHART_PTS.length < 2) return;
+  const g = svg.querySelector('.scrub'), lab = document.getElementById('scrub-lab');
+  const vs = CHART_PTS.map(p => p.v).concat([DATA.peak.value, DATA.peak.value * 0.9]);
+  const lo = Math.min(...vs) * 0.997, hi = Math.max(...vs) * 1.003, W = 340, H = 150;
+  const move = ev => {
+    const t = ev.touches ? ev.touches[0] : ev, r = svg.getBoundingClientRect();
+    const i = Math.max(0, Math.min(CHART_PTS.length - 1, Math.round(((t.clientX - r.left) / r.width * W - 4) / ((W - 8) / (CHART_PTS.length - 1)))));
+    const p = CHART_PTS[i], x = 4 + i * (W - 8) / (CHART_PTS.length - 1), y = 10 + (hi - p.v) / (hi - lo) * (H - 32);
+    g.classList.remove('hidden'); g.querySelector('line').setAttribute('x1', x); g.querySelector('line').setAttribute('x2', x);
+    g.querySelector('circle').setAttribute('cx', x); g.querySelector('circle').setAttribute('cy', y);
+    const dd = (p.v / DATA.peak.value - 1) * 100;
+    lab.textContent = `${p.live ? 'Now' : dshort(p.d)} · ${$f(p.v)} · ${pc(dd, 1)} from peak`; lab.classList.add('on');
+    if (ev.cancelable) ev.preventDefault();
+  };
+  const end = () => { g.classList.add('hidden'); lab.classList.remove('on'); };
+  svg.addEventListener('touchstart', move, { passive: false }); svg.addEventListener('touchmove', move, { passive: false }); svg.addEventListener('touchend', end);
+  svg.addEventListener('mousemove', move); svg.addEventListener('mouseleave', end);
+}
+function spark(sym, liveC) {
+  let pts = ((DATA.px_history || {})[sym] || []).slice(-40).map(([d, v]) => ({ d, v }));
+  if (liveC) pts.push({ d: 'now', v: liveC });
+  if (pts.length < 3) return '<svg class="spk"></svg>';
+  const lo = Math.min(...pts.map(p => p.v)), hi = Math.max(...pts.map(p => p.v)), rg = hi - lo || 1;
+  const up = pts[pts.length - 1].v >= pts[0].v;
+  const pl = pts.map((p, i) => `${(i * 76 / (pts.length - 1)).toFixed(1)},${(36 - (p.v - lo) / rg * 32).toFixed(1)}`).join(' ');
+  return `<svg class="spk" viewBox="0 0 76 40" preserveAspectRatio="none"><polyline points="${pl}" fill="none" stroke="${up ? '#30d158' : '#ff453a'}" stroke-width="1.8" stroke-linejoin="round"/></svg>`;
 }
 
-function upcoming(n) {
-  return allTodos().filter(t => !STATE.done[t.id]).sort((a, b) => (a.due || '9') < (b.due || '9') ? -1 : 1).slice(0, n);
+/* ---------- shared pieces ---------- */
+function statusCard(T) {
+  const peak = DATA.peak.value, line = peak * 0.9, room = T.v - line, pctRoom = room / T.v * 100;
+  const gauge = DATA.next_gauge ? dshort(DATA.next_gauge.slice(0, 10)) : 'quarter-end';
+  if (room >= 0) return `<div class="status ok"><b>Normal.</b> ${$k(room)} (${pctRoom.toFixed(1)}%) above the freeze line. Only the ${gauge} read counts.</div>`;
+  return `<div class="status bad"><b>Below the freeze line.</b> ${$k(-room)} (${(-pctRoom).toFixed(1)}%) under it. If the ${gauge} read closes below, spending moves to the $100K-a-year freeze plan.</div>`;
 }
-function dueTag(d) {
-  if (!d) return '';
-  const days = Math.round((new Date(d + 'T12:00:00') - new Date()) / 864e5);
-  const c = days < 0 ? 'over' : days <= 3 ? 'soon' : '';
-  return `<span class="due ${c}">${days < 0 ? 'Overdue · ' : days === 0 ? 'Today · ' : ''}${dshort(d)}</span>`;
+function allTodos() { return [...(DATA.todos || []), ...(STATE.added || []).map(t => ({ kind: 'action', ...t, mine: true }))]; }
+function dueKey(t) { return t.due || '9999'; }
+function dueLabel(t) {
+  if (t.when) return { txt: t.when, c: '' };
+  if (!t.due) return { txt: '', c: '' };
+  const days = Math.round((new Date(t.due + 'T12:00:00') - new Date()) / 864e5);
+  if (days < 0) return { txt: 'Overdue', c: 'over' };
+  if (days === 0) return { txt: 'Today', c: 'soon' };
+  if (days <= 6) return { txt: new Date(t.due + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'short' }), c: 'soon' };
+  return { txt: dshort(t.due), c: '' };
+}
+function todoRow(t) {
+  const done = !!STATE.done[t.id], dl = dueLabel(t), open = OPEN.has('t:' + t.id);
+  return `<div class="li todo ${done ? 'done' : ''}" data-todo="${esc(t.id)}">
+    ${t.kind === 'event' ? '<span class="evt"></span>' : `<button class="chk" aria-label="${done ? 'Mark not done' : 'Mark done'}">${done ? '✓' : ''}</button>`}
+    <div class="main"><div class="t">${esc(t.title)}</div>${t.detail && open ? `<div class="sub wrap">${esc(t.detail)}</div>` : ''}</div>
+    <span class="due ${dl.c}">${esc(dl.txt)}</span></div>`;
+}
+function upNext(n) { return allTodos().filter(t => t.kind !== 'event' && !STATE.done[t.id]).sort((a, b) => dueKey(a) < dueKey(b) ? -1 : 1).slice(0, n); }
+function newsRow(n) {
+  return `<a class="li news" href="${esc(safeUrl(n.url))}" target="_blank" rel="noopener noreferrer"><div class="main">
+    <div class="src">${n.tick ? esc(n.tick) + ' · ' : ''}${esc(n.source)} · ${esc(new Date(n.datetime * 1000).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}</div>
+    <div class="h">${esc(n.headline)}</div></div></a>`;
+}
+function claudeLine() {
+  const L = (DATA.read || {}).lines || [];
+  const x = L.find(l => /next action/i.test(l.k)) || L[0];
+  if (!x) return '';
+  const s = x.v.split(/(?<=\.)\s/)[0];
+  return s.length > 180 ? s.slice(0, 177) + '…' : s;
 }
 
-function vSummary() {
-  const T = totals(), peak = DATA.peak.value, dd = (T.v / peak - 1) * 100;
-  const line10 = peak * 0.9, cushion = T.v - line10;
-  const base = T.v - T.d, dpct = base ? T.d / base * 100 : 0;
-  const pos = Math.min(100, Math.max(0, -dd / 25 * 100));
-  const F = DATA.funded, chips = T.v + (F ? F.expected_cash : 0);
-  const tips = DATA.tips, be = tips.breakeven_real;
-  const bucketPct = T.bucket / DATA.bucket.target * 100;
-  const groups = {};
-  for (const x of T.acc) { const g = x.a.group; groups[g] = groups[g] || { v: 0, d: 0 }; groups[g].v += x.v; groups[g].d += x.d; }
+/* ---------- Today ---------- */
+function vToday() {
+  const T = totals(), base = T.v - T.d, dpct = base ? T.d / base * 100 : 0;
+  const when = marketOpen() ? 'today' : wday();
+  const movers = bySymbol('all').filter(h => (h.kind === 'stock' || h.kind === 'fund') && h.sym !== 'SGOV' && h.d && h.v > 0).map(h => ({ ...h, p: h.d / (h.v - h.d) * 100 }))
+    .sort((a, b) => Math.abs(b.p) - Math.abs(a.p)).slice(0, 4);
+  const heads = (NEWS || []).slice(0, 3);
   return `
-  <div class="hero">
-    <div class="big tnum">${$f(T.v)}</div>
-    <div class="chg ${cls(T.d)} tnum">${QTIME ? `${$s(T.d)} (${pc(dpct)}) ${marketOpen() ? 'today' : 'on ' + (quoteDay() || new Date()).toLocaleDateString('en-US', { weekday: 'short', timeZone: 'America/New_York' })}` : 'Last close'} </div>
-    <div class="meta">${QTIME ? (marketOpen() ? '<span class="badge live">LIVE</span> estimate on file share counts' : '<span class="badge">CLOSED</span> last prices on file share counts') : `<span class="badge">CLOSE</span> ${esc(DATA.brief.label)} · Claude's brief`}${!SECRETS.finnhub ? ' · add a Finnhub key for live quotes' : ''}</div>
-  </div>
-  <div class="card" style="padding:10px 8px 6px">${chart(T)}</div>
-  <div class="card">
-    <h3><span>Cut line</span><span class="${dd <= -10 ? 'loss' : dd <= -7 ? 'warn' : 'gain'}">${dd <= -10 ? 'BELOW 10%' : 'NORMAL'}</span></h3>
-    <div class="v tnum ${cushion < 0 ? 'loss' : ''}">${$f(Math.abs(cushion))} <span style="font-size:15px;font-weight:600" class="muted">${cushion >= 0 ? 'above' : 'below'} the 10% line</span></div>
-    <div class="s tnum">${pc(dd)} vs the ${$m(peak)} peak · a ${(Math.abs(cushion) / T.v * 100).toFixed(1)}% ${cushion >= 0 ? 'fall' : 'rise'} ${cushion >= 0 ? 'reaches' : 'clears'} it</div>
-    <div class="gauge"><div class="track"></div>
-      ${[10, 15, 20].map(p => `<div class="tick" style="left:${p / 25 * 100}%"></div>`).join('')}
-      <div class="me" style="left:${pos}%"></div></div>
-    <div class="gauge-lab"><span>Peak</span><span>10% freeze</span><span>15% college</span><span>20% HELOC</span><span>25%</span></div>
-    <div class="s">Only the ${dshort(DATA.next_gauge.slice(0, 10))} quarter-end read can start the $100K freeze.</div>
-  </div>
-  <div class="grid2">
-    <div class="card"><h3>Funded ratio</h3>
-      ${F ? `<div class="v tnum">${(chips / F.price_hi).toFixed(2)}</div><div class="s tnum">${(chips / F.price_hi).toFixed(3)}–${(chips / F.price_lo).toFixed(3)} · gap ${$m(F.price_hi - chips)}</div><div class="s" style="font-size:12px">${esc(F.label)}</div>` : '<div class="s">Not in this file</div>'}
-    </div>
-    <div class="card"><h3>Bridge bucket</h3>
-      <div class="v tnum">${$m(T.bucket)}</div><div class="s tnum">${bucketPct.toFixed(0)}% of ${$m(DATA.bucket.target)}</div>
-      <div class="bar"><i style="width:${Math.min(100, bucketPct)}%"></i></div></div>
-    <div class="card"><h3>TIPS real</h3>
-      <div class="v tnum">${tips.real['10y'] ?? '–'}%</div><div class="s tnum">10-yr · 7-yr ${tips.real['7y'] ?? '–'}% vs ${be}% break-even</div>
-      <div class="s ${tips.real['7y'] >= be ? 'gain' : 'warn'}">${tips.real['7y'] >= be ? 'Buy on schedule' : 'Below break-even: decide'}</div></div>
-    <div class="card"><h3>Today</h3>
-      ${Object.entries(groups).map(([g, x]) => `<div class="s tnum" style="display:flex;justify-content:space-between"><span>${esc(g)}</span><span class="${cls(x.d)}">${QTIME ? $s(x.d) : $m(x.v)}</span></div>`).join('')}
-    </div>
-  </div>
-  <div class="sect"><span>Next up</span></div>
-  <div class="list">${upcoming(3).map(t => `<div class="li"><div class="main"><div class="t" style="font-size:16px">${esc(t.title)}</div></div>${dueTag(t.due)}</div>`).join('') || '<div class="li muted">Nothing open</div>'}</div>
-  <p class="foot">Data file ${esc(new Date(DATA.generated).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}. Estimates on the last tracker's share counts; a quarter-end custodian pull is the official read. Planning record, not advice.</p>`;
+  <div class="hero"><div class="big tnum">${$f(T.v)}</div>
+    <div class="chg ${cls(T.d)} tnum">${QTIME ? `${$s(T.d)} (${pc(dpct)}) ${when}` : `Last close, ${esc(dshort(DATA.brief.close_date))}`}</div></div>
+  ${statusCard(T)}
+  ${portfolioChart(T)}
+  ${movers.length ? `<div class="sect"><span>Your stocks ${marketOpen() ? 'today' : wday()}</span><button class="lnk" data-go="holdings" data-sort="move">All</button></div>
+    <div class="movers">${movers.map(h => `<button class="mc" data-sheet="${esc(h.sym)}"><b>${esc(h.sym)}</b>${spark(h.sym, h.c)}<em class="${cls(h.p)}">${pc(h.p)}</em></button>`).join('')}</div>` : ''}
+  <div class="sect"><span>Up next</span><button class="lnk" data-go="plan">All</button></div>
+  <div class="list">${upNext(3).map(todoRow).join('') || '<div class="li muted">Nothing open</div>'}</div>
+  <div class="sect"><span>Headlines</span><button class="lnk" data-go="news">News ›</button></div>
+  <div class="list">${heads.length ? heads.map(newsRow).join('') : `<div class="li"><div class="main"><div class="src">CLAUDE · ${esc(dshort(DATA.brief.date))}</div><div class="h">${esc(claudeLine() || 'No headlines yet.')}</div></div></div>`}</div>
+  <p class="foot">Estimates on the latest share counts; the quarter-end custodian pull is the official read. Planning record, not advice.</p>`;
 }
 
+/* ---------- Holdings ---------- */
+function pillHtml(h) {
+  if (h.kind === 'bond' || h.kind === 'flat' || h.sym === 'SGOV') return `<button class="pill fl" data-pill>—</button>`;
+  const dp = h.v - h.d ? h.d / (h.v - h.d) * 100 : 0;
+  let txt, n;
+  if (PILL === 0) { n = dp; txt = QTIME ? pc(dp) : '0.00%'; }
+  else if (PILL === 1) { n = h.d; txt = $ks(h.d); }
+  else { if (!h.cost) return `<button class="pill fl" data-pill>—</button>`; n = h.costV - h.cost; txt = pc((h.costV / h.cost - 1) * 100, 0); }
+  return `<button class="pill ${n > 0.0005 ? 'up' : n < -0.0005 ? 'dn' : 'fl'} tnum" data-pill>${txt}</button>`;
+}
 function vHoldings() {
   const T = totals();
-  const seg = `<div class="seg"><button data-mode="positions" class="${HOLD_MODE === 'positions' ? 'on' : ''}">Positions</button><button data-mode="accounts" class="${HOLD_MODE === 'accounts' ? 'on' : ''}">Accounts</button></div>`;
-  if (HOLD_MODE === 'accounts') {
-    return seg + `<div class="list">` + T.acc.map(x => {
-      const k = 'a:' + x.a.id, base = x.v - x.d;
-      const rows = OPEN.has(k) ? `<div class="expand">${x.a.positions.map(p => { const y = value(p); return `<div class="er"><span>${esc(p.sym)}</span><span class="tnum">${$f(y.v)}</span></div>`; }).join('')}${x.a.cash ? `<div class="er"><span>Cash</span><span class="tnum">${$f(x.a.cash)}</span></div>` : ''}</div>` : '';
-      return `<div class="li" data-open="${k}"><div class="main"><div class="t">${esc(x.a.name)}</div><div class="sub">${esc(x.a.owner)} · ${esc(x.a.group)}</div></div>
-        <div class="r"><div class="rv tnum">${$f(x.v)}</div><div class="sub tnum ${cls(x.d)}">${QTIME ? $s(x.d) : ''}</div></div>${QTIME ? pill(base ? x.d / base * 100 : 0) : ''}</div>${rows}`;
-    }).join('') + `</div>` + (T.rec ? `<p class="foot">Includes ${$f(T.rec)} receivable: ${esc(DATA.receivables.map(r => r.label).join('; '))}.</p>` : '');
-  }
-  const m = {};
-  for (const a of DATA.accounts) for (const p of a.positions) {
-    const y = value(p), k = p.sym;
-    m[k] = m[k] || { sym: k, v: 0, d: 0, qty: 0, cost: 0, hasCost: true, kind: p.kind, c: y.c, est: y.est, rows: [] };
-    m[k].v += y.v; m[k].d += y.d; m[k].qty += p.qty || 0;
-    if (p.basis != null && p.kind !== 'bond') m[k].cost += p.basis * p.qty; else m[k].hasCost = false;
-    m[k].rows.push({ a, p, y });
-  }
-  const list = Object.values(m).sort((a, b) => b.v - a.v);
-  return seg + `<div class="list">` + list.map(h => {
-    const base = h.v - h.d, k = 'p:' + h.sym;
-    const gain = h.hasCost && h.cost ? h.v - h.cost : null;
-    const exp = OPEN.has(k) ? `<div class="expand">
-        ${h.c ? `<div class="er"><span>Price${h.est ? ' (est.)' : ''}</span><span class="tnum">${$f(h.c, 2)}</span></div>` : ''}
-        ${h.qty && h.kind !== 'blend' ? `<div class="er"><span>${h.kind === 'bond' ? 'Face' : 'Shares'}</span><span class="tnum">${h.qty.toLocaleString('en-US', { maximumFractionDigits: 3 })}</span></div>` : ''}
-        ${gain != null ? `<div class="er"><span>Gain vs cost</span><span class="tnum ${cls(gain)}">${$s(gain)}</span></div>` : ''}
-        ${h.rows.map(r => `<div class="er"><span>${esc(r.a.name)} · ${esc(r.a.owner)}</span><span class="tnum">${$f(r.y.v)}</span></div>`).join('')}
-      </div>` : '';
-    const sub = h.kind === 'bond' ? 'Treasury · bucket' : h.kind === 'fund' ? 'Mutual fund · est.' : h.kind === 'blend' ? 'Target-date · est.' : `${(h.v / T.v * 100).toFixed(1)}% of book`;
-    return `<div class="li" data-open="${esc(k)}"><div class="main"><div class="t">${esc(h.sym)}</div><div class="sub">${sub}</div></div>
-      <div class="r"><div class="rv tnum">${$f(h.v)}</div><div class="sub tnum ${cls(h.d)}">${QTIME && h.d ? $s(h.d) : ''}</div></div>
-      ${h.kind === 'bond' || h.kind === 'flat' ? '<span class="pill fl">–</span>' : QTIME ? pill(base ? h.d / base * 100 : 0) : ''}</div>${exp}`;
-  }).join('') + `</div>`;
+  let list = bySymbol(HFILTER);
+  const gainPct = h => h.cost ? h.costV / h.cost - 1 : -1e9;
+  list.sort(HSORT === 'move' ? (a, b) => (b.v - b.d ? b.d / (b.v - b.d) : 0) - (a.v - a.d ? a.d / (a.v - a.d) : 0) : HSORT === 'gain' ? (a, b) => gainPct(b) - gainPct(a) : (a, b) => b.v - a.v);
+  const sumV = list.reduce((s, h) => s + h.v, 0), sumD = list.reduce((s, h) => s + h.d, 0);
+  const cut = HFILTER === 'all' && HSORT === 'value' && !SHOWALL ? 12 : list.length;
+  const shown = list.slice(0, cut), rest = list.slice(cut);
+  const chip = (k, t) => `<button class="chip ${HFILTER === k ? 'on' : ''}" data-filter="${k}">${t}</button>`;
+  const srt = (k, t) => `<button class="${HSORT === k ? 'on' : ''}" data-hsort="${k}">${t}</button>`;
+  const pillName = ['% today', '$ today', 'gain vs cost'][PILL];
+  return `<div class="chips">${chip('all', 'All')}${chip('Taxable', 'Trust')}${chip('IRA', 'IRAs')}${chip('401k', '401(k)s')}${chip('bucket', 'Bucket')}</div>
+    <div class="sortbar">${srt('value', 'Value')}${srt('move', 'Today')}${srt('gain', 'Gain')}</div>
+    <div class="subtot tnum"><span>${$f(sumV)}</span><span class="${cls(sumD)}">${QTIME ? $s(sumD) + ' ' + (marketOpen() ? 'today' : wday()) : ''}</span></div>
+    ${HFILTER === 'all' && T.v - sumV > 1 ? `<div class="foot" style="margin-top:-.25rem">Plus ${$f(T.v - sumV)} of cash and money owed (dividends) = ${$f(T.v)} total.</div>` : ''}
+    <div class="list">${shown.map(h => {
+      const sub = h.kind === 'bond' ? 'Treasury · bucket' : h.kind === 'blend' ? `${$k(h.v)} · target-date, est.` : `${$k(h.v)} · ${(h.v / T.v * 100).toFixed(1)}%${h.kind === 'fund' ? ' · est.' : ''}`;
+      const name = h.kind === 'bond' ? h.sym.replace(/^UST /, '').replace(/(\d{2})\/(\d{2})\/(\d{4})/, (m, a, b, c) => new Date(`${c}-${a}-${b}T12:00:00`).toLocaleDateString('en-US', { month: 'short', year: 'numeric' })) : h.sym;
+      return `<div class="li hold" data-sheet="${esc(h.sym)}"><div class="main"><div class="t">${esc(name)}</div><div class="sub">${sub}</div></div>
+        ${h.kind === 'stock' || h.kind === 'fund' ? spark(h.sym, h.kind === 'stock' && Q[h.sym] ? Q[h.sym].c : null) : '<svg class="spk"></svg>'}
+        ${pillHtml(h)}</div>`;
+    }).join('')}
+    ${rest.length ? `<button class="li more" data-showall><div class="main">Show ${rest.length} smaller positions</div><span class="lnk">${$k(rest.reduce((s, h) => s + h.v, 0))} ›</span></button>` : ''}</div>
+    <p class="foot">Tap a pill to switch between ${pillName === '% today' ? '<b>% today</b>' : '% today'}, ${PILL === 1 ? '<b>$ today</b>' : '$ today'} and ${PILL === 2 ? '<b>gain vs cost</b>' : 'gain vs cost'}. Tap a row for detail. Gain covers accounts with a recorded cost.</p>`;
 }
 
-function vBonds() {
-  const T = totals(), t = DATA.tips, be = t.breakeven_real;
-  const rungs = [];
-  for (const a of DATA.accounts) for (const p of a.positions) if (p.bucket) rungs.push({ p, y: value(p) });
-  const bpct = T.bucket / DATA.bucket.target * 100;
-  const mats = ['2y', '5y', '7y', '10y', '20y', '30y'];
-  return `
-  <div class="card"><h3><span>Bridge bucket</span><span>${bpct.toFixed(0)}%</span></h3>
-    <div class="v tnum">${$f(T.bucket)}</div><div class="s tnum">of ${$f(DATA.bucket.target)} target · ${esc(DATA.bucket.note)}</div>
-    <div class="bar"><i style="width:${Math.min(100, bpct)}%"></i></div></div>
-  <div class="list">${rungs.map(r => `<div class="li"><div class="main"><div class="t" style="font-size:16px">${esc(r.p.sym)}</div><div class="sub">${r.p.cusip ? 'CUSIP ' + esc(r.p.cusip) : 'T-bill ETF · ' + r.p.qty.toLocaleString('en-US', { maximumFractionDigits: 1 }) + ' sh'}</div></div><div class="rv tnum">${$f(r.y.v)}</div></div>`).join('')}</div>
-  <div class="sect"><span>Treasury yields</span><span>H.15 ${esc(t.column || '')}</span></div>
-  <div class="card"><table class="t tnum"><tr><th>Maturity</th><th>Nominal</th><th>Real</th><th>vs ${be}%</th></tr>
-    ${mats.filter(m => t.nominal[m] != null || t.real[m] != null).map(m => { const r = t.real[m]; const g = r != null ? Math.round((r - be) * 100) : null;
-      return `<tr><td>${m.replace('y', '-yr')}</td><td>${t.nominal[m] != null ? t.nominal[m].toFixed(2) + '%' : '–'}</td><td>${r != null ? r.toFixed(2) + '%' : '–'}</td><td class="${g == null ? '' : g >= 0 ? 'gain' : 'warn'}">${g == null ? '' : (g >= 0 ? '+' : '') + g + ' bp'}</td></tr>`; }).join('')}
-  </table>
-  <div class="s">TIPS share rule: at or above ${be}% real on the maturity bought, buy on schedule. Below it, run the numbers and decide.</div></div>
-  ${DATA.brief.breakeven_pct ? `<div class="card"><h3>Rigid breakeven (context)</h3><div class="v tnum">${DATA.brief.breakeven_pct.toFixed(2)}%</div><div class="s">30-yr real ${t.real['30y'] ?? '–'}% · balance-scaled estimate from the brief</div></div>` : ''}`;
+/* ---------- position sheet ---------- */
+function renderSheet() {
+  const host = $('#sheet');
+  if (!SHEET) { host.classList.add('hidden'); host.innerHTML = ''; return; }
+  host.classList.remove('hidden');
+  let inner;
+  if (SHEET === 'settings') inner = settingsHtml();
+  else {
+    const h = bySymbol('all').find(x => x.sym === SHEET);
+    if (!h) { SHEET = null; return renderSheet(); }
+    const dp = h.v - h.d ? h.d / (h.v - h.d) * 100 : 0;
+    const hist = ((DATA.px_history || {})[h.sym] || []).map(([d, v]) => ({ d, v }));
+    if (h.kind === 'stock' && Q[h.sym]) hist.push({ d: etParts().date, v: Q[h.sym].c, live: true });
+    const news = SHEET_NEWS && SHEET_NEWS.sym === h.sym ? SHEET_NEWS.items : null;
+    inner = `<div class="sh-head"><div><div class="sh-t">${esc(h.sym)}</div><div class="sub">${$f(h.v)} · ${(h.v / totals().v * 100).toFixed(1)}% of the book</div></div><button class="done-btn" data-close>Done</button></div>
+      ${hist.length >= 3 ? `<div class="card">${chartSvg(hist)}</div>` : ''}
+      <div class="list">
+        ${h.kind !== 'bond' && h.kind !== 'flat' ? `<div class="li"><div class="main">Today</div><span class="tnum ${cls(h.d)}">${QTIME ? `${$s(h.d)} · ${pc(dp)}` : '—'}</span></div>` : ''}
+        ${h.c && h.kind !== 'blend' ? `<div class="li"><div class="main">Price${h.est ? ' (est.)' : ''}</div><span class="tnum">${$f(h.c, 2)}</span></div>` : ''}
+        ${h.qty && h.kind !== 'blend' ? `<div class="li"><div class="main">${h.kind === 'bond' ? 'Face value' : 'Shares'}</div><span class="tnum">${h.qty.toLocaleString('en-US', { maximumFractionDigits: 3 })}</span></div>` : ''}
+        ${h.cost ? `<div class="li"><div class="main">Gain vs cost${h.costV < h.v - 1 ? ' (accounts with cost)' : ''}</div><span class="tnum ${cls(h.costV - h.cost)}">${$s(h.costV - h.cost)} · ${pc((h.costV / h.cost - 1) * 100, 0)}</span></div>` : ''}
+      </div>
+      <div class="sect"><span>By account</span></div>
+      <div class="list">${h.rows.sort((a, b) => b.y.v - a.y.v).map(r => `<div class="li"><div class="main">${esc(r.a.name)}<div class="sub">${esc(r.a.owner)}</div></div><span class="tnum">${$f(r.y.v)}</span></div>`).join('')}</div>
+      ${h.kind === 'stock' && !ETFS.has(h.sym) && h.sym !== 'BGL' ? `<div class="sect"><span>${esc(h.sym)} news</span></div><div class="list">${news === null ? '<div class="li muted">Loading…</div>' : news.length ? news.map(n => newsRow(n)).join('') : '<div class="li muted">No stories this week.</div>'}</div>` : ''}`;
+    if (news === null && h.kind === 'stock' && !ETFS.has(h.sym)) fetchCompanyNews(h.sym).then(items => { SHEET_NEWS = { sym: h.sym, items }; if (SHEET === h.sym) renderSheet(); });
+  }
+  host.innerHTML = `<div class="backdrop" data-close></div><div class="sheet-body"><div class="grab"></div>${inner}</div>`;
+}
+function settingsHtml() {
+  const v = vault() || {}, al = +(localStorage.getItem('kfi.autolock') || 5);
+  return `<div class="sh-head"><div class="sh-t">Settings</div><button class="done-btn" data-close>Done</button></div>
+    <div class="list">
+      <button class="li" data-lock><div class="main">Lock now</div><span class="lnk">›</span></button>
+      <div class="li"><div class="main">Auto-lock</div><span class="seg-mini">${[1, 5, 15].map(m => `<button data-autolock="${m}" class="${al === m ? 'on' : ''}">${m} min</button>`).join('')}</span></div>
+      <div class="li"><div class="main">Unlock</div><span class="muted">${v.mode === 'pin' ? 'Passcode' : 'Face ID'}</span></div>
+    </div>
+    <div class="sect"><span>Quotes and news</span></div>
+    <form class="list" id="finn-form" autocomplete="off"><div class="li"><input id="finn-key" class="field-inline left" type="password" placeholder="${SECRETS.finnhub ? 'Saved. Paste a new key to replace' : 'Finnhub key'}" spellcheck="false" autocapitalize="off"><button class="lnk" type="submit">Save</button></div></form>
+    <div class="sect"><span>About</span></div>
+    <div class="list"><div class="li"><div class="main">Version</div><span class="muted">${VERSION}</span></div>
+      <div class="li"><div class="main">Data file</div><span class="muted">${esc(new Date(DATA.generated).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}</span></div>
+      <div class="li"><div class="main">Brief</div><span class="muted">${esc(dshort(DATA.brief.date))}</span></div></div>
+    <div class="list" style="margin-top:28px"><button class="li danger" data-reset><div class="main">Reset this device…</div></button></div>
+    <p class="foot">Reset removes the saved keys and cached data from this phone only. Your data repo is untouched.</p>`;
 }
 
+/* ---------- News ---------- */
 function vNews() {
+  const chip = (k, t) => `<button class="chip ${NFILTER === k ? 'on' : ''}" data-nfilter="${k}">${t}</button>`;
   const r = DATA.read || {};
-  const read = (r.flags || []).length ? `<div class="sect"><span>Claude's read</span><span>${esc(dshort(DATA.brief.date))}</span></div>
-    <div class="list read">${r.flags.map(f => `<div class="li"><div class="main" style="white-space:normal"><div class="t2">${esc(f.t)}</div><p>${esc(f.b)}</p></div></div>`).join('')}</div>` : '';
-  const data = (r.data || []).length ? `<div class="sect"><span>The data</span></div><div class="list read">${r.data.map(x => `<div class="li"><div class="main"><div class="t2">${esc(x.what)} <span class="muted" style="font-weight:400">· ${esc(x.when)}</span></div><p>${esc(x.actual)} <span class="muted">vs ${esc(x.cons)}</span></p><p class="muted">${esc(x.read)}</p></div></div>`).join('')}</div>` : '';
-  let live = '';
-  if (!SECRETS.finnhub) live = '<p class="foot">Add a free Finnhub key in Settings (lock, then Reset) for live market and company headlines.</p>';
-  else if (!NEWS) live = '<p class="foot">Loading headlines…</p>';
-  else live = `<div class="sect"><span>Headlines</span></div><div class="list news">${NEWS.map(n => `<div class="li"><a class="main" href="${esc(safeUrl(n.url))}" target="_blank" rel="noopener noreferrer">
-      <div class="src">${n.tick ? esc(n.tick) + ' · ' : ''}${esc(n.source)} · ${new Date(n.datetime * 1000).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</div>
-      <div class="h">${esc(n.headline)}</div>${n.summary ? `<div class="sm">${esc(n.summary)}</div>` : ''}</a></div>`).join('')}</div>`;
-  return read + live + data;
+  let body;
+  if (NFILTER === 'claude') {
+    body = `<div class="list read">${(r.lines || []).map(l => `<div class="li"><div class="main wrap"><div class="t2">${esc(l.k)}</div><p>${esc(l.v)}</p></div></div>`).join('')}
+      ${(r.flags || []).map(f => `<div class="li"><div class="main wrap"><div class="t2">${esc(f.t)}</div><p>${esc(f.b)}</p></div></div>`).join('')}</div>
+      ${(r.data || []).length ? `<div class="sect"><span>The data</span></div><div class="list read">${r.data.map(x => `<div class="li"><div class="main wrap"><div class="t2">${esc(x.what)} <span class="muted">· ${esc(x.when)}</span></div><p>${esc(x.actual)} <span class="muted">vs ${esc(x.cons)}</span></p><p class="muted">${esc(x.read)}</p></div></div>`).join('')}</div>` : ''}`;
+  } else if (!SECRETS.finnhub) body = '<p class="foot">Add a free Finnhub key in Settings (gear, top right) for live headlines.</p>';
+  else if (!NEWS) body = '<div class="list"><div class="li muted">Loading headlines…</div></div>';
+  else {
+    const items = NEWS.filter(n => NFILTER === 'all' || (NFILTER === 'mine' ? n.tick : !n.tick));
+    body = `<div class="list">${items.map(newsRow).join('') || '<div class="li muted">Nothing here right now.</div>'}</div>`;
+  }
+  const one = claudeLine();
+  return `<div class="chips">${chip('all', 'All')}${chip('mine', 'My stocks')}${chip('market', 'Market')}${chip('claude', 'Claude')}</div>
+    ${one && NFILTER !== 'claude' ? `<button class="claude-line" data-nfilter="claude"><b>Claude, ${esc(dshort(DATA.brief.date))}:</b> ${esc(one)} <span class="lnk">More ›</span></button>` : ''}
+    ${body}`;
 }
 
-function allTodos() { return [...(DATA.todos || []), ...(STATE.added || []).map(t => ({ ...t, mine: true }))]; }
-function vTodo() {
-  const all = allTodos().sort((a, b) => (a.due || '9') < (b.due || '9') ? -1 : 1);
-  const open = all.filter(t => !STATE.done[t.id]), done = all.filter(t => STATE.done[t.id]);
-  const row = t => `<div class="li todo ${STATE.done[t.id] ? 'done' : ''}" data-todo="${esc(t.id)}"><div class="chk">${STATE.done[t.id] ? '✓' : ''}</div>
-     <div class="main" style="white-space:normal"><div class="t" style="white-space:normal;font-size:16px">${esc(t.title)}</div>${t.detail && OPEN.has('t:' + t.id) ? `<div class="sub" style="white-space:normal;margin-top:4px">${esc(t.detail)}</div>` : ''}</div>${dueTag(t.due)}</div>`;
-  return `<form class="add" id="add-form"><input id="add-in" placeholder="Add a to-do (syncs to Claude)" maxlength="140"><button>Add</button></form>
-    <div class="list">${open.map(row).join('') || '<div class="li muted">All done</div>'}</div>
-    ${done.length ? `<div class="sect"><span>Done</span></div><div class="list">${done.map(row).join('')}</div>` : ''}
-    <p class="foot">Tap the circle to tick; tap the text for detail. Ticks and new items save to the private data repo, where Claude reads them.</p>`;
+/* ---------- Plan ---------- */
+function vPlan() {
+  const T = totals(), peak = DATA.peak.value;
+  const rules = (DATA.lines || []).map(l => {
+    const level = peak * (1 - l.pct / 100), room = T.v - level, away = room / T.v * 100;
+    const fill = Math.max(0, Math.min(100, away / l.pct * 100));
+    return `<div class="rl"><div class="rt"><span>${esc(l.label)} · ${l.pct}%</span><b class="${room >= 0 ? (l.pct === 10 ? 'gain' : '') : 'loss'}">${room >= 0 ? away.toFixed(1) + '% away' : (-away).toFixed(1) + '% below'}</b></div>
+      <div class="rb"><i style="width:${fill}%" class="${room < 0 ? 'neg' : ''}"></i></div>${l.pct === 10 ? `<div class="sub wrap">${$k(Math.abs(room))} of ${room >= 0 ? 'room' : 'shortfall'}. ${esc(l.detail)}.</div>` : ''}</div>`;
+  }).join('');
+  // bucket ladder
+  const rungs = [];
+  for (const a of DATA.accounts) for (const p of a.positions) if (p.bucket) {
+    const v = value(p).v;
+    const m = p.sym.match(/(\d{2})\/(\d{2})\/(\d{4})/);
+    const md = m ? new Date(`${m[3]}-${m[1]}-${m[2]}T12:00:00`).toLocaleDateString('en-US', { month: 'short', year: '2-digit' }).replace(' ', " '") : '';
+    const lab = p.sym === 'SGOV' ? ['SGOV', 'cash'] : /TIPS/.test(p.sym) ? ['TIPS', md] : ['Note', md];
+    rungs.push({ v, lab, solid: true });
+  }
+  for (const e of (DATA.funded && DATA.funded.expected_items) || []) if (e.amount > 0) rungs.push({ v: e.amount, lab: [/bonus/i.test(e.label) ? 'Bonus' : 'Expected', 'coming'], solid: false });
+  const mx = Math.max(...rungs.map(r => r.v), 1), bw = 300 / Math.max(rungs.length, 1);
+  const ladder = `<svg class="ladder" viewBox="0 0 320 130">${rungs.map((r, i) => {
+    const h = Math.max(6, r.v / mx * 78), x = 10 + i * bw + bw * 0.18, w = bw * 0.64, y = 96 - h;
+    return `${r.solid ? `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="5" fill="#0a84ff"/>` : `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="5" fill="none" stroke="#ff9f0a" stroke-dasharray="4 3"/>`}
+      <text x="${x + w / 2}" y="${y - 5}" fill="${r.solid ? '#fff' : '#ff9f0a'}" font-size="11" text-anchor="middle">${$k(r.v)}</text>
+      <text x="${x + w / 2}" y="110" fill="#8e8e93" font-size="10.5" text-anchor="middle">${esc(r.lab[0])}</text><text x="${x + w / 2}" y="123" fill="#8e8e93" font-size="10.5" text-anchor="middle">${esc(r.lab[1])}</text>`;
+  }).join('')}</svg>`;
+  const bpct = T.bucket / DATA.bucket.target * 100;
+  const F = DATA.funded, chips = T.v + (F ? F.expected_cash : 0), t = DATA.tips, be = t.breakeven_real, r7 = t.real['7y'], r10 = t.real['10y'];
+  // to-dos
+  const all = allTodos().filter(x => PSEG === 'actions' ? x.kind !== 'event' : x.kind === 'event');
+  const open = all.filter(x => !STATE.done[x.id]).sort((a, b) => dueKey(a) < dueKey(b) ? -1 : 1), done = all.filter(x => STATE.done[x.id]);
+  const groups = [];
+  for (const x of open) {
+    let g;
+    if (x.when) g = x.when;
+    else if (!x.due) g = 'Anytime';
+    else { const days = (new Date(x.due + 'T12:00:00') - new Date()) / 864e5; g = days < 0 ? 'Overdue' : days <= 6 ? 'This week' : new Date(x.due + 'T12:00:00').toLocaleDateString('en-US', { month: 'long' }); }
+    const last = groups[groups.length - 1]; if (last && last.g === g) last.items.push(x); else groups.push({ g, items: [x] });
+  }
+  return `<div class="sect"><span>Rules</span><span>from ${$k(peak)} peak</span></div><div class="list rules">${rules}</div>
+    <div class="card lad"><div class="lad-t"><span>Bridge bucket</span><b class="tnum">${$k(T.bucket)} <small>of ${$k(DATA.bucket.target)} · ${bpct.toFixed(0)}%</small></b></div>${ladder}
+      <div class="sub">Solid: in place. Dashed: expected, not yet received.</div></div>
+    <div class="tiles">
+      <div class="tile"><div class="k">Funded</div>${F ? `<div class="v tnum">${(chips / F.price_hi).toFixed(2)}</div><div class="s">${$k(F.price_hi - chips)} short of a riskless lock</div>` : '<div class="s">Not in this file</div>'}</div>
+      <div class="tile"><div class="k">TIPS 7 / 10-yr</div><div class="v tnum">${r7 ?? '–'}%</div><div class="s ${r7 >= be ? 'gain' : 'warn'}">${r10 ?? '–'}% · rule ≥ ${be}% ${r7 >= be ? '✓' : '✗'}</div></div>
+    </div>
+    <div class="sect"><span>To-do</span></div>
+    <div class="seg">${[['actions', 'Actions'], ['calendar', 'Calendar']].map(([k, tx]) => `<button data-pseg="${k}" class="${PSEG === k ? 'on' : ''}">${tx}</button>`).join('')}</div>
+    ${PSEG === 'actions' ? `<form class="add" id="add-form"><input id="add-in" placeholder="Add a to-do (syncs to Claude)" maxlength="140" enterkeyhint="done"><button aria-label="Add">+</button></form>` : ''}
+    ${groups.map(g => `<div class="sect"><span>${esc(g.g)}</span></div><div class="list">${g.items.map(todoRow).join('')}</div>`).join('') || '<div class="list"><div class="li muted">Nothing open</div></div>'}
+    ${done.length ? `<button class="sect lnk" data-showdone>${SHOW_DONE ? 'Hide' : 'Show'} ${done.length} done</button>${SHOW_DONE ? `<div class="list">${done.map(todoRow).join('')}</div>` : ''}` : ''}
+    <p class="foot">Funded ratio: study method, not canon; no rule keys to it. Tap a to-do for detail.</p>`;
 }
 
-/* ---------------- events ---------------- */
+/* ================= events ================= */
 document.addEventListener('click', async e => {
-  const tab = e.target.closest('.tabbar button');
-  if (tab) { TAB = tab.dataset.tab; OPEN.clear(); render(); window.scrollTo(0, 0); if (TAB === 'news' && !NEWS) { await fetchNews(); render(); } return; }
-  const m = e.target.closest('.seg button'); if (m) { HOLD_MODE = m.dataset.mode; render(); return; }
-  const chk = e.target.closest('.todo .chk');
-  if (chk) {
-    const id = chk.parentElement.dataset.todo;
+  const el = sel => e.target.closest(sel);
+  let b;
+  if ((b = el('.tabbar button'))) { TAB = b.dataset.tab; OPEN.clear(); render(); window.scrollTo(0, 0); if (TAB === 'news' && !NEWS) { await fetchNews(); render(); } return; }
+  if ((b = el('[data-go]'))) { TAB = b.dataset.go; if (b.dataset.sort) HSORT = b.dataset.sort; render(); window.scrollTo(0, 0); if (TAB === 'news' && !NEWS) { await fetchNews(); render(); } return; }
+  if ((b = el('[data-range]'))) { RANGE = b.dataset.range; render(); return; }
+  if ((b = el('[data-filter]'))) { HFILTER = b.dataset.filter; SHOWALL = false; render(); return; }
+  if ((b = el('[data-hsort]'))) { HSORT = b.dataset.hsort; render(); return; }
+  if (el('[data-pill]')) { PILL = (PILL + 1) % 3; render(); return; }
+  if (el('[data-showall]')) { SHOWALL = true; render(); return; }
+  if ((b = el('[data-nfilter]'))) { NFILTER = b.dataset.nfilter; render(); window.scrollTo(0, 0); return; }
+  if ((b = el('[data-pseg]'))) { PSEG = b.dataset.pseg; render(); return; }
+  if (el('[data-showdone]')) { SHOW_DONE = !SHOW_DONE; render(); return; }
+  if (el('[data-close]')) { SHEET = null; renderSheet(); return; }
+  if (el('[data-lock]')) { SHEET = null; lock(true); return; }
+  if ((b = el('[data-autolock]'))) { localStorage.setItem('kfi.autolock', b.dataset.autolock); renderSheet(); return; }
+  if (el('[data-reset]')) { if (confirm('Remove the saved keys and cached data from this phone? You will set it up again.')) resetDevice(); return; }
+  if ((b = el('[data-sheet]'))) { SHEET = b.dataset.sheet; SHEET_NEWS = null; renderSheet(); return; }
+  if ((b = el('.todo .chk'))) {
+    const id = b.closest('[data-todo]').dataset.todo;
     if (STATE.done[id]) delete STATE.done[id]; else STATE.done[id] = new Date().toISOString();
     render(); saveState((STATE.done[id] ? 'done ' : 'reopen ') + id); return;
   }
-  const t = e.target.closest('[data-todo]'); if (t) { const k = 't:' + t.dataset.todo; OPEN.has(k) ? OPEN.delete(k) : OPEN.add(k); render(); return; }
-  const o = e.target.closest('[data-open]'); if (o) { const k = o.dataset.open; OPEN.has(k) ? OPEN.delete(k) : OPEN.add(k); render(); }
+  if ((b = el('[data-todo]'))) { const k = 't:' + b.dataset.todo; OPEN.has(k) ? OPEN.delete(k) : OPEN.add(k); render(); return; }
 });
-document.addEventListener('submit', e => {
-  if (e.target.id !== 'add-form') return;
+document.addEventListener('submit', async e => {
   e.preventDefault();
-  const v = $('#add-in').value.trim(); if (!v) return;
-  STATE.added = STATE.added || [];
-  STATE.added.push({ id: 'u' + Date.now(), title: v, added: new Date().toISOString() });
-  render(); saveState('add');
+  if (e.target.id === 'add-form') {
+    const v = $('#add-in').value.trim(); if (!v) return;
+    STATE.added = STATE.added || [];
+    STATE.added.push({ id: 'u' + Date.now(), title: v, added: new Date().toISOString() });
+    render(); saveState('add');
+  } else if (e.target.id === 'finn-form') {
+    const k = $('#finn-key').value.trim(); if (!k) return;
+    SECRETS.finnhub = k;
+    const v = vault(); v.box = await seal(KEY, SECRETS); localStorage.setItem(VAULT, JSON.stringify(v));
+    toast('Finnhub key saved'); SHEET = null; NEWS = null; await refresh(false); if (TAB === 'news') { await fetchNews(); render(); }
+  }
 });
+function resetDevice() { localStorage.removeItem(VAULT); localStorage.removeItem(CACHE); idb('del').catch(() => {}).finally(() => location.reload()); }
 $('#setup-form').addEventListener('submit', doSetup);
 $('#unlock-btn').addEventListener('click', () => unlock());
 $('#pin-form').addEventListener('submit', e => { e.preventDefault(); unlock($('#pin-input').value); $('#pin-input').value = ''; });
-$('#reset-btn').addEventListener('click', () => {
-  if (confirm('Remove the saved keys and cached data from this phone? You will set it up again.')) { localStorage.removeItem(VAULT); localStorage.removeItem(CACHE); idb('del').catch(() => {}).finally(() => location.reload()); }
-});
-$('#lock-btn').addEventListener('click', lock);
+$('#reset-btn').addEventListener('click', () => { if (confirm('Remove the saved keys and cached data from this phone? You will set it up again.')) resetDevice(); });
+$('#settings-btn').addEventListener('click', () => { SHEET = 'settings'; renderSheet(); });
 $('#refresh-btn').addEventListener('click', () => refresh(true));
 document.addEventListener('visibilitychange', () => {
+  const ms = +(localStorage.getItem('kfi.autolock') || 5) * 60000;
   if (document.hidden) hiddenAt = Date.now();
-  else if (KEY && hiddenAt && Date.now() - hiddenAt > AUTOLOCK_MS) lock();
+  else if (KEY && hiddenAt && Date.now() - hiddenAt > ms) lock();
   else if (KEY) refresh(false);
 });
+// pull to refresh
+let pullY = null;
+window.addEventListener('touchstart', e => { pullY = window.scrollY <= 0 && !SHEET && !e.target.closest('.chart') ? e.touches[0].clientY : null; }, { passive: true });
+window.addEventListener('touchmove', e => { if (pullY == null) return; const dy = e.touches[0].clientY - pullY; $('#ptr').classList.toggle('on', dy > 70); $('#ptr').style.opacity = Math.min(1, dy / 70); }, { passive: true });
+window.addEventListener('touchend', () => { if (pullY != null && $('#ptr').classList.contains('on')) refresh(true); pullY = null; $('#ptr').classList.remove('on'); $('#ptr').style.opacity = 0; });
 
-function marketOpen() {
-  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short', hour: 'numeric', minute: 'numeric', hour12: false }).formatToParts(new Date()).map(x => [x.type, x.value]));
-  const mins = (+p.hour % 24) * 60 + +p.minute;
-  return !['Sat', 'Sun'].includes(p.weekday) && mins >= 570 && mins <= 960;
-}
 async function refresh(full) {
   const b = $('#refresh-btn'); b.classList.add('spin');
   try {
     if (full) { await loadData(); NEWS = null; }
     await fetchQuotes();
-    if (TAB === 'news' && !NEWS) await fetchNews();
+    if (!NEWS) await fetchNews();
   } catch (e) { toast('Refresh failed: ' + e.message); }
   b.classList.remove('spin'); render();
 }
@@ -518,9 +708,11 @@ async function enterApp() {
   try { await loadData(); } catch (e) { if (!DATA) { $('#view').innerHTML = `<div class="card">Could not load the data file: ${esc(e.message)}</div>`; return; } toast('Offline: showing the saved copy'); }
   render();
   await fetchQuotes(); render();
+  fetchNews().then(render);
   clearInterval(timer);
   timer = setInterval(() => { if (!document.hidden && marketOpen()) fetchQuotes().then(render); }, 60000);
 }
 
+for (const k of Object.keys(ICON)) { const el = document.getElementById('ti-' + k); if (el) el.innerHTML = ICON[k]; }
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
 startLock();

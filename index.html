@@ -12,7 +12,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://api.github.com https://finnhub.io; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; base-uri 'none'; form-action 'none'">
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
 <title>KFI</title>
 </head>
 <body>
@@ -26,8 +26,8 @@
       <input id="pin-input" type="password" inputmode="numeric" placeholder="Passcode" class="field">
       <button class="btn primary" type="submit">Unlock</button>
     </form>
-    <button id="reset-btn" class="link">Reset this device</button>
-    <p class="muted" style="font-size:12px;margin-top:18px">Version 4</p>
+    <button id="reset-btn" class="link hidden">Trouble unlocking? Reset this device</button>
+    <p id="lock-ver" class="muted small"></p>
   </div>
 </div>
 
@@ -39,38 +39,40 @@
       <div class="group">
         <label class="row"><span>Data repo</span><input id="s-repo" class="field-inline" value="uscscott32-ai/kfi-data" spellcheck="false" autocapitalize="off"></label>
         <label class="row"><span>GitHub token</span><input id="s-token" class="field-inline" type="password" placeholder="github_pat_…" spellcheck="false" autocapitalize="off"></label>
-        <label class="row"><span>Finnhub key</span><input id="s-finn" class="field-inline" type="password" placeholder="optional, for live quotes" spellcheck="false" autocapitalize="off"></label>
+        <label class="row"><span>Finnhub key</span><input id="s-finn" class="field-inline" type="password" placeholder="for live quotes" spellcheck="false" autocapitalize="off"></label>
       </div>
-      <p class="foot">GitHub token: fine-grained, only the data repo, Contents read and write. Finnhub: free key from finnhub.io (live quotes and news).</p>
+      <p class="foot">GitHub token: fine-grained, only the data repo, Contents read and write. Finnhub: free key from finnhub.io.</p>
       <button class="btn primary wide" type="submit">Continue and turn on Face ID</button>
       <p id="setup-msg" class="muted center"></p>
-      <p class="muted center" style="font-size:12px">Version 4</p>
+      <p class="muted center small">Version 5</p>
     </form>
   </div>
 </div>
 
 <div id="app" class="screen hidden">
+  <div id="ptr" class="ptr">↓ Release to refresh</div>
+  <div id="stale" class="banner hidden"></div>
   <header class="nav">
     <div class="nav-row">
-      <div>
+      <div class="nav-l">
         <div id="nav-sub" class="nav-sub"></div>
-        <h1 id="nav-title" class="large">KFI – Summary</h1>
+        <h1 id="nav-title" class="large">KFI – Today</h1>
       </div>
       <div class="nav-actions">
-        <button id="refresh-btn" class="icon-btn" aria-label="Refresh">↻</button>
-        <button id="lock-btn" class="icon-btn" aria-label="Lock">⏻</button>
+        <button id="refresh-btn" class="icon-btn" aria-label="Refresh"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button id="settings-btn" class="icon-btn" aria-label="Settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
       </div>
     </div>
   </header>
   <main id="view"></main>
   <nav class="tabbar">
-    <button data-tab="summary" class="on"><span class="ti">◉</span>Summary</button>
-    <button data-tab="holdings"><span class="ti">≣</span>Holdings</button>
-    <button data-tab="bonds"><span class="ti">⌬</span>Bonds</button>
-    <button data-tab="news"><span class="ti">✦</span>News</button>
-    <button data-tab="todo"><span class="ti">☑</span>To-Do</button>
+    <button data-tab="today" class="on"><span class="ti" id="ti-today"></span>Today</button>
+    <button data-tab="holdings"><span class="ti" id="ti-holdings"></span>Holdings</button>
+    <button data-tab="news"><span class="ti" id="ti-news"></span>News</button>
+    <button data-tab="plan"><span class="ti" id="ti-plan"></span>Plan</button>
   </nav>
+  <div id="sheet" class="sheet hidden"></div>
 </div>
-<script src="app.js?v=4"></script>
+<script src="app.js?v=5"></script>
 </body>
 </html>
