@@ -7,7 +7,7 @@
 
 const $ = s => document.querySelector(s);
 const VAULT = 'ledger.vault.v1', CACHE = 'ledger.cache.v1', STATE_PATH = 'data/todo-state.json', DATA_PATH = 'data/ledger.json';
-const VERSION = '5.2';
+const VERSION = '6';
 const enc = new TextEncoder(), dec = new TextDecoder();
 const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
 const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));

@@ -139,3 +139,23 @@ button.sect{border:0}
 .seg-mini button{padding:5px 9px;border-radius:6px;font-size:.78rem;color:var(--mu);min-height:30px}
 .seg-mini button.on{background:#48484a;color:#fff}
 .toast{position:fixed;left:50%;bottom:calc(var(--sab) + 84px);transform:translateX(-50%);background:var(--card2);padding:10px 16px;border-radius:20px;font-size:.85rem;z-index:30;max-width:90%}
+
+/* ===== Game Day theme (USC cardinal #990000, gold #FFCC00), Dec 23, 2026 ===== */
+:root{--bg:#f6f2ec;--card:#fff;--card2:#efe9e1;--sep:#e4ddd3;--tx:#1b1b1b;--mu:#6f6a64;--bl:#990000;--gr:#1f8f3f;--rd:#c62b1f;--or:#b36b00;--gold:#FFCC00;--card-cardinal:#990000}
+.nav{background:#990000;color:#fff}.nav .nav-sub{color:#ffd966}h1.large{color:inherit}.nav h1.large{color:#fff}
+.icon-btn{background:rgba(255,255,255,.14);color:var(--gold)}
+.tabbar{background:rgba(255,255,255,.95);border-top-color:var(--sep)}
+.chip{background:#fff;color:#3a3a3a;border:1px solid var(--sep)}.chip.on{background:#990000;color:#fff;border-color:#990000}
+.status.ok{background:#e6f4ea;color:#1b4d2b}.status.bad{background:#fbe4e2;color:#6b1610}
+.pill.fl{color:var(--mu)}
+.add button,.btn.primary{background:#990000;color:#fff}.todo.done .chk{background:#990000;border-color:#990000}
+.subtot,.due,.chip{color:#3a3a3a}b{color:var(--tx)}.status.ok b{color:var(--gr)}.status.bad b{color:var(--rd)}
+.claude-line,.read p{color:#3a3a3a}.claude-line b{color:var(--tx)}
+.sheet-body{background:var(--bg)}.backdrop{background:rgba(0,0,0,.35)}.grab{background:#c9c2b8}
+.seg-mini button.on,button.on{background:#fff;color:var(--tx);box-shadow:0 1px 2px rgba(0,0,0,.12)}
+.tabbar button.on{background:none;box-shadow:none;color:#990000}
+.toast{background:#1b1b1b;color:#fff}
+.chart [stroke="#f2f2f7"]{stroke:#1b1b1b}.chart [fill="#f2f2f7"]{fill:#1b1b1b}#gf stop{stop-color:#990000}
+svg [fill="#0a84ff"]{fill:#990000}svg [stroke="#0a84ff"]{stroke:#990000}
+.banner{background:#5a0000;color:#ffd966}
+.lock,.page{background:var(--bg)}
