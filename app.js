@@ -1,5 +1,5 @@
 'use strict';
-/* KFI: a private portfolio dashboard.
+/* KYFI (Kyman Financial Independence): a private portfolio dashboard.
    - No account links. Holdings come from a JSON file in a PRIVATE GitHub repo, written by Claude.
    - Secrets (GitHub token, Finnhub key) are encrypted on this device with a key that only a
      Face ID passkey (WebAuthn PRF) can produce. Fallback where PRF is missing: a passcode.
@@ -7,7 +7,7 @@
 
 const $ = s => document.querySelector(s);
 const VAULT = 'ledger.vault.v1', CACHE = 'ledger.cache.v1', STATE_PATH = 'data/todo-state.json', DATA_PATH = 'data/ledger.json';
-const VERSION = '6';
+const VERSION = '6.1';
 const enc = new TextEncoder(), dec = new TextDecoder();
 const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
 const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
@@ -43,8 +43,8 @@ async function open_(key, box) {
 async function passkeyCreate(prfSalt) {
   const cred = await navigator.credentials.create({ publicKey: {
     challenge: crypto.getRandomValues(new Uint8Array(32)),
-    rp: { name: 'KFI', id: location.hostname },
-    user: { id: crypto.getRandomValues(new Uint8Array(16)), name: 'KFI', displayName: 'KFI' },
+    rp: { name: 'KYFI', id: location.hostname },
+    user: { id: crypto.getRandomValues(new Uint8Array(16)), name: 'KYFI', displayName: 'KYFI' },
     pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
     authenticatorSelection: { residentKey: 'required', userVerification: 'required', authenticatorAttachment: 'platform' },
     extensions: { prf: { eval: { first: prfSalt } } }
@@ -332,7 +332,7 @@ const TITLES = { today: 'Today', holdings: 'Holdings', news: 'News', plan: 'Plan
 
 function render() {
   if (!DATA) return;
-  $('#nav-title').textContent = 'KFI – ' + TITLES[TAB];
+  $('#nav-title').textContent = 'KYFI – ' + TITLES[TAB];
   const qd = Math.max(0, ...Object.values(Q).map(q => q.t || 0));
   const sub = $('#nav-sub');
   if (QTIME && marketOpen()) sub.innerHTML = `<span class="live">● LIVE</span> · ${esc(QTIME.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }))}`;

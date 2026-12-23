@@ -1,4 +1,4 @@
-# KFI
+# KYFI
 
 A private, Face ID–locked portfolio dashboard that installs to the iPhone home screen (PWA).
 

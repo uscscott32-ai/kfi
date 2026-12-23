@@ -5,5 +5,5 @@
 <circle cx="138" cy="28" r="7" fill="#fff"/>
 <line x1="22" y1="98" x2="138" y2="98" stroke="#fff" stroke-width="3" stroke-dasharray="6 6" stroke-linecap="round"/>
 <g transform="translate(24,112) scale(1.75)" fill="none" stroke="#FFCC00" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
-<path d="M0 0 V16 M10 0 L0 9.5 M3.6 6.2 L10.5 16"/><path d="M18 16 V0 H27.5 M18 8 H25.5"/><path d="M35.5 0 V16"/></g>
+<path d="M0 0 V16 M10 0 L0 9.5 M3.6 6.2 L10.5 16"/><path d="M17 0 L22.5 8.5 L28 0 M22.5 8.5 V16"/><path d="M35 16 V0 H44.5 M35 8 H42.5"/><path d="M52.5 0 V16"/></g>
 </svg>
